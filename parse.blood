@@ -1,0 +1,283 @@
+namespace dockerlint
+
+/// One instruction: `RUN`, `COPY`, ... in capitals, the rest of it on one line, and where it starts.
+pub struct Step {
+    pub name: str,
+    pub rest: str,
+    pub line: u64,
+    /// Rule codes that a `# hadolint ignore=` comment above it turns off.
+    pub ignored: Vec<str>,
+    /// Inside an `ONBUILD`.
+    pub onbuild: bool,
+}
+
+/// One command of a shell line, split into words with their quotes removed.
+pub struct Cmd { pub words: Vec<str> }
+
+priv fn ends_open(line: str, escape: str) -> bool { line.trim_end().ends_with(escape) }
+
+/// Splits a Dockerfile into its instructions.
+pub fn steps(src: str) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let text_only = if src.starts_with("\u{feff}") { src[3..].clone() } else { src.clone() }
+    let lines = text_only.replace("\r\n", "\n").split("\n")
+    let escape = "\\"
+    let ignored: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let text = lines[i].trim().clone()
+        let at = i + 1
+        i += 1
+        // An ignore comment only counts for the line right after it.
+        if text == "" || text.starts_with("#") { ignored.clear() }
+        if text == "" { continue }
+        if text.starts_with("#") {
+            let note = text[1..].trim().clone()
+            if std.text.lower(note).replace(" ", "") == "escape=`" { escape = "`" }
+            if note.starts_with("hadolint ignore") && (try note.find("ignore=")) is .Ok(k) {
+                let tail = note[k + 7..].clone()
+                for c in tail.split(",") { ignored.push(c.trim().clone()) }
+            }
+            continue
+        }
+        let whole = ""
+        let part = text.clone()
+        loop {
+            if !ends_open(part, escape) { whole.push(part); break }
+            let cut = part.trim_end().len() - 1
+            whole.push(part[..cut])
+            whole.push(" ")
+            // Comments and blank lines may sit between continued lines.
+            while i < lines.len() && (lines[i].trim() == "" || lines[i].trim().starts_with("#")) { i += 1 }
+            if i >= lines.len() { break }
+            part = lines[i].clone()
+            i += 1
+        }
+        let (name, rest) = first(whole)
+        let docs = std.text.upper(name)
+        if docs == "RUN" || docs == "COPY" || docs == "ADD" {
+            for mark in heredocs(rest) {
+                while i < lines.len() && lines[i].trim() != mark {
+                    if docs == "RUN" { rest.push("\n"); rest.push(lines[i]) }
+                    i += 1
+                }
+                i += 1
+            }
+        }
+        if docs == "ONBUILD" {
+            let (inner, tail) = first(rest)
+            out.push(Step { name: "ONBUILD", rest: std.text.upper(inner), line: at, ignored: ignored.clone(), onbuild: false })
+            out.push(Step { name: std.text.upper(inner), rest: tail, line: at, ignored: ignored.clone(), onbuild: true })
+        } else {
+            out.push(Step { name: docs, rest, line: at, ignored: ignored.clone(), onbuild: false })
+        }
+        ignored.clear()
+    }
+    out
+}
+
+/// The first word of `s`, and what follows it.
+pub fn first(s: str) -> (str, str) {
+    let t = s.trim()
+    let i: u64 = 0
+    while i < t.len() && t.byte(i) != 32 && t.byte(i) != 9 { i += 1 }
+    (t[..i].clone(), t[i..].trim().clone())
+}
+
+/// The end markers of `<<EOF`-style blocks that `rest` opens.
+priv fn heredocs(rest: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in rest.split(" ") {
+        let at = w.find("<<") ?? w.len()
+        if at >= w.len() || w[at..].starts_with("<<<") { continue }
+        let tail = w[at + 2..].clone()
+        let mark = tail.replace("-", "").replace("\"", "").replace("'", "")
+        if mark != "" && std.text.is_ascii_alpha(mark.byte(0)) { out.push(mark) }
+    }
+    out
+}
+
+/// Takes `--name=value` options off the front of an instruction.
+pub fn flags(rest: str) -> (Vec<str>, str) {
+    let out: Vec<str> = []
+    let left = rest.clone()
+    while left.starts_with("--") {
+        let (f, r) = first(left)
+        out.push(f)
+        left = r
+    }
+    (out, left)
+}
+
+/// The value of `--name=` among `given`.
+pub fn flag(given: Vec<str>, name: str) -> Option<str> {
+    for f in given { if f.starts_with("--$name=") { return Option.Some(f[name.len() + 3..].clone()) } }
+    Option.None
+}
+
+/// The strings of a `["a", "b"]` list, or none when `s` is not one.
+pub fn list(s: str) -> Option<Vec<str>> {
+    if !s.starts_with("[") { return Option.None }
+    try { Option.Some(std.json.decode<Vec<str>>(s)?) } catch { std.json.Bad { .. } => Option.None }
+}
+
+/// Words separated by blanks, with quotes respected and removed.
+pub fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in shell(s).cmds { for w in c.words { out.push(w.clone()) } }
+    out
+}
+
+pub fn one_of(s: str, any: [str]) -> bool {
+    for a in any { if a == s { return true } }
+    false
+}
+
+/// Whether `w` is a redirection such as `>` or `2>`, which can follow a `)` with no command of its own.
+priv fn is_redirect(w: str) -> bool { w.starts_with(">") || w.starts_with("<") || w.starts_with("1>") || w.starts_with("2>") }
+
+/// The rules turned off for the whole file by `# hadolint global ignore=` comments.
+pub fn global_ignores(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in src.split("\n") {
+        let t = l.trim()
+        if !t.starts_with("#") { continue }
+        let note = t[1..].trim().clone()
+        if !note.starts_with("hadolint global ignore") { continue }
+        let tail = note[(note.find("=") ?? note.len() - 1) + 1..].clone()
+        for c in tail.split(",") { out.push(c.trim().clone()) }
+    }
+    out
+}
+
+pub struct Shell { pub cmds: Vec<Cmd>, pub piped: bool }
+
+/// Splits a shell line into its commands, including those inside `$(...)` and `( ... )`.
+pub fn shell(s: str) -> Shell {
+    let r = Shell { cmds: [], piped: false }
+    let inner: Vec<str> = []
+    let now: Vec<str> = []
+    let word = ""
+    let open = false
+    let i: u64 = 0
+    let n = s.len()
+    let start: u64 = 0
+    // Text is copied in runs, so that bytes of one character stay together.
+    while i < n {
+        let b = s.byte(i)
+        if b == 92 && i + 1 < n && s.byte(i + 1) == 10 {
+            word.push(s[start..i])
+            if open || word != "" { now.push(word.clone()) }
+            word = ""
+            open = false
+            i += 2
+            start = i
+            continue
+        }
+        if b == 92 && i + 1 < n {
+            word.push(s[start..i])
+            open = true
+            start = i + 1
+            i += 2
+            while i < n && s.byte(i) >= 128 && s.byte(i) < 192 { i += 1 }
+            continue
+        }
+        if b == 39 {
+            word.push(s[start..i])
+            open = true
+            let from = i + 1
+            i = from
+            while i < n && s.byte(i) != 39 { i += 1 }
+            word.push(s[from..i])
+            i = std.num.min(i + 1, n)
+            start = i
+            continue
+        }
+        if b == 34 {
+            word.push(s[start..i])
+            open = true
+            i += 1
+            start = i
+            while i < n && s.byte(i) != 34 {
+                if s.byte(i) == 92 && i + 1 < n { word.push(s[start..i]); start = i + 1; i += 2; while i < n && s.byte(i) >= 128 && s.byte(i) < 192 { i += 1 }; continue }
+                if s.byte(i) == 36 && i + 1 < n && s.byte(i + 1) == 40 {
+                    let e = close(s, i + 1)
+                    inner.push(s[i + 2..e].clone())
+                    i = std.num.min(e + 1, n)
+                    continue
+                }
+                if s.byte(i) == 96 {
+                    let from = i + 1
+                    i = from
+                    while i < n && s.byte(i) != 96 { i += 1 }
+                    inner.push(s[from..std.num.min(i, n)].clone())
+                    i = std.num.min(i + 1, n)
+                    continue
+                }
+                i += 1
+            }
+            word.push(s[start..i])
+            i = std.num.min(i + 1, n)
+            start = i
+            continue
+        }
+        if b == 36 && i + 1 < n && s.byte(i + 1) == 40 {
+            let e = close(s, i + 1)
+            inner.push(s[i + 2..e].clone())
+            open = true
+            i = std.num.min(e + 1, n)
+            continue
+        }
+        if b == 96 {
+            let from = i + 1
+            i = from
+            while i < n && s.byte(i) != 96 { i += 1 }
+            inner.push(s[from..i].clone())
+            open = true
+            i = std.num.min(i + 1, n)
+            continue
+        }
+        let blank = b == 32 || b == 9
+        let cut = b == 59 || b == 10 || b == 124 || b == 38 || b == 40 || b == 41
+        let redirect = b == 38 && i > 0 && (s.byte(i - 1) == 62 || (i + 1 < n && s.byte(i + 1) == 62))
+        if b == 35 && !open && start == i {
+            while i < n && s.byte(i) != 10 { i += 1 }
+            start = i
+            continue
+        }
+        if (blank || cut) && !redirect {
+            word.push(s[start..i])
+            if open || word != "" { now.push(word.clone()) }
+            word = ""
+            open = false
+            if cut {
+                if b == 124 && i + 1 < n && s.byte(i + 1) != 124 && (i == 0 || s.byte(i - 1) != 124) { r.piped = true }
+                if now.len() > 0 && !is_redirect(now[0]) { r.cmds.push(Cmd { words: now.clone() }) }
+                now.clear()
+            }
+            i += 1
+            start = i
+            continue
+        }
+        i += 1
+    }
+    word.push(s[start..n])
+    if open || word != "" { now.push(word.clone()) }
+    if now.len() > 0 && !is_redirect(now[0]) { r.cmds.push(Cmd { words: now.clone() }) }
+    for c in inner {
+        let more = shell(c)
+        if more.piped { r.piped = true }
+        for m in more.cmds { r.cmds.push(Cmd { words: m.words.clone() }) }
+    }
+    r
+}
+
+/// Where the `(` at `at` is closed.
+priv fn close(s: str, at: u64) -> u64 {
+    let depth: u64 = 0
+    for i in at..s.len() {
+        if s.byte(i) == 40 { depth += 1 }
+        if s.byte(i) == 41 { depth -= 1; if depth == 0 { return i } }
+    }
+    s.len()
+}

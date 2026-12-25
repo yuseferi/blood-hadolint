@@ -1,0 +1,97 @@
+namespace dockerlint
+
+/// The findings for `src` as `line:code`, without those the tests do not care about.
+priv fn codes(src: str) -> str {
+    let out: Vec<str> = []
+    for f in lint(src, "Dockerfile", []) { out.push("${f.line}:${f.code}") }
+    std.text.join(out, " ")
+}
+
+priv fn body(line: str) -> str { codes("FROM a:1\n$line\n") }
+
+test "instructions join continued lines and skip comments inside them" {
+    let s = steps("FROM a\nRUN b \\\n  # note\n\n  c\nCMD [\"d\"]\n")
+    assert s.len() == 3
+    assert words(s[1].rest) == ["b", "c"]
+    assert s[2].line == 6
+}
+
+test "heredocs belong to their RUN" {
+    let s = steps("RUN <<EOF\ncd /x\nFROM y\nEOF\nCMD z\n")
+    assert s.len() == 2 && s[1].name == "CMD" && s[1].line == 5
+}
+
+test "shell lines split into commands" {
+    let sh = shell("a 'b c' && X=1 d \"e $$(f | g)\"; (h) > /dev/null 2>&1")
+    let names: Vec<str> = []
+    for c in sh.cmds { names.push(call(c).prog.clone()) }
+    assert names == ["a", "d", "h", "f", "g"]
+    assert sh.piped
+    assert sh.cmds[0].words == ["a", "b c"]
+    assert !shell("a || b").piped
+}
+
+test "base images" {
+    assert codes("FROM a\n") == "1:DL3006"
+    assert codes("FROM h:5000/a\n") == "1:DL3006"
+    assert codes("FROM a:latest\n") == "1:DL3007"
+    assert codes("FROM a@sha256:0\nFROM scratch\nFROM $$X\n") == ""
+    assert codes("FROM a:1 AS b\nFROM b\n") == ""
+    assert codes("FROM a:1 AS b\nFROM a:1 AS b\n") == "2:DL3024"
+    assert codes("RUN a\nFROM a:1\n") == "1:DL3061"
+}
+
+test "package managers" {
+    assert body("RUN apt-get install a") == "2:DL3008 2:DL3014 2:DL3015"
+    assert body("RUN apt-get update && apt-get install -qqy --no-install-recommends a=1 && rm -rf /var/lib/apt/lists/*") == ""
+    assert body("RUN apt-get update") == "2:DL3009"
+    assert body("RUN apk add a") == "2:DL3018 2:DL3019"
+    assert body("RUN --mount=type=cache,target=/var/cache/apk apk add a=1") == ""
+    assert body("RUN pip install a") == "2:DL3013 2:DL3042"
+    assert body("RUN python3 -m pip install --no-cache-dir -r r.txt") == ""
+    assert body("RUN pipenv install a") == ""
+    assert body("RUN npm install @a/b c@1") == "2:DL3016"
+    assert body("RUN yum clean all && yum install -y a-1") == "2:DL3032"
+    assert body("RUN yum install -y a-1 && yum clean all") == ""
+}
+
+test "copies" {
+    assert body("COPY a b") == "2:DL3045"
+    assert body("WORKDIR /x\nCOPY a b .") == "3:DL3021"
+    assert body("ADD a /b") == "2:DL3020"
+    assert body("ADD a.tar.gz https://x/y /b/") == ""
+    assert body("COPY --from=zz /a /b") == "2:DL3022"
+    assert codes("FROM a:1 AS b\nCOPY --from=b /a /b\n") == "2:DL3023"
+}
+
+test "a stage keeps what the stage below it set" {
+    assert codes("FROM a:1 AS b\nWORKDIR /x\nENV PIP_NO_CACHE_DIR=1\nFROM b\nCOPY c .\nRUN pip install c==1\n") == ""
+    assert codes("FROM a:1 AS b\nRUN apt-get update\nFROM c:1\n") == ""
+    assert codes("FROM a:1 AS b\nRUN apt-get update\nFROM b\n") == "2:DL3009"
+}
+
+test "commands and users" {
+    assert body("CMD a") == "2:DL3025"
+    assert body("CMD [\"a\"]\nCMD [\"b\"]") == "3:DL4003"
+    assert body("HEALTHCHECK --retries=3 CMD a") == "2:DL3025"
+    assert body("USER root\nUSER x") == ""
+    assert body("USER 0:0") == "2:DL3002"
+    assert body("RUN a | b") == "2:DL4006"
+    assert body("SHELL [\"/bin/bash\", \"-o\", \"pipefail\", \"-c\"]\nRUN a | b") == ""
+    assert body("RUN a\nRUN b") == "3:DL3059"
+    assert body("RUN a && b\nRUN c") == ""
+    assert body("EXPOSE 80 70000/tcp") == "2:DL3011"
+}
+
+test "rules can be ignored for one instruction or for all" {
+    assert body("# hadolint ignore=DL3003,DL3004\nRUN cd /a && sudo b\nRUN cd /c") == "4:DL3003"
+    assert body("# hadolint ignore=DL3003\n\nRUN cd /a") == "4:DL3003"
+    assert lint("FROM a\n", "x", ["DL3006"]).len() == 0
+    assert codes("FROM a:1\nRUN cd /a && b\n# hadolint global ignore=DL3003, DL3004\nRUN sudo c\n") == ""
+}
+
+test "odd input is survived" {
+    for s in ["", "\\", "RUN", "FROM", "RUN \\", "RUN \"", "RUN '", "RUN $$(", "RUN `", "RUN <<", "COPY", "ONBUILD", "HEALTHCHECK", "ENV PIP_NO_CACHE_DIR", "USER", "WORKDIR", "RUN é\\é \"\\é\"", "RUN <<EOF\n"] {
+        assert lint(s, "x", []).len() < 5
+    }
+}

@@ -1,0 +1,227 @@
+namespace dockerlint
+
+/// A command without the variable settings and shell keywords in front of it.
+pub struct Call { pub prog: str, pub args: Vec<str> }
+
+pub fn call(c: Cmd) -> Call {
+    let i: u64 = 0
+    while i < c.words.len() {
+        let w = c.words[i].clone()
+        let eq = w.find("=") ?? w.len()
+        let name = w[..eq].clone()
+        let sets = eq < w.len() && name != "" && !name.contains("/") && !name.starts_with("-") && !name.contains("$")
+        let keyword = one_of(w, ["if", "then", "else", "elif", "do", "while", "until", "!", "{", "time"])
+        if !sets && !keyword { break }
+        i += 1
+    }
+    if i >= c.words.len() { return Call { prog: "", args: [] } }
+    Call { prog: c.words[i].clone(), args: c.words[i + 1..].to_vec() }
+}
+
+pub fn Call.has(c: Call, any: Vec<str>) -> bool {
+    for a in c.args { if any.contains(a) { return true } }
+    false
+}
+
+/// Whether a short flag such as `y` is given, alone or in a group like `-qy`.
+pub fn Call.short(c: Call, letter: str) -> bool {
+    for a in c.args { if a.starts_with("-") && !a.starts_with("--") && a.contains(letter) { return true } }
+    false
+}
+
+/// The arguments after subcommand `sub` that are not flags, or none when `sub` is not used.
+/// `valued` names the flags whose value is a separate word.
+pub fn Call.after(c: Call, sub: Vec<str>, valued: Vec<str>) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let seen = false
+    let skip = false
+    for a in c.args {
+        if skip { skip = false; continue }
+        if valued.contains(a) { skip = true; continue }
+        if a.starts_with("-") { continue }
+        if !seen {
+            if !sub.contains(a) { return Option.None }
+            seen = true
+            continue
+        }
+        if a.starts_with(">") || a.starts_with("<") || a.starts_with("2>") || a.starts_with("1>") { continue }
+        out.push(a.clone())
+    }
+    if seen { Option.Some(out) } else { Option.None }
+}
+
+priv fn is_url(s: str) -> bool { s.contains("://") }
+
+priv fn is_local(s: str) -> bool { s.starts_with(".") || s.starts_with("/") || s.starts_with("~") }
+
+/// Whether some package in `given` names no version. `marks` are the signs that one does.
+priv fn loose(given: Vec<str>, marks: Vec<str>) -> bool {
+    for p in given {
+        let fixed = false
+        for m in marks { if p.contains(m) { fixed = true } }
+        if !fixed { return true }
+    }
+    false
+}
+
+/// Whether an rpm package name such as `curl-8.0` ends in a version.
+priv fn rpm_fixed(p: str) -> bool {
+    let bytes = p.len()
+    for i in 1..bytes {
+        if p.byte(i - 1) == 45 && (p.byte(i) == 36 || (p.byte(i) >= 48 && p.byte(i) <= 57)) { return true }
+    }
+    is_local(p) && p.ends_with(".rpm")
+}
+
+priv fn is_pip(c: Call) -> Option<Call> {
+    let base = c.prog
+    if (base.starts_with("pip") && base != "pipenv") {
+        return Option.Some(c.clone())
+    }
+    if base.starts_with("python") && c.args.len() > 1 && c.args[0] == "-m" && c.args[1] == "pip" {
+        return Option.Some(Call { prog: "pip", args: c.args[2..].to_vec() })
+    }
+    Option.None
+}
+
+priv fn pip_loose(given: Vec<str>) -> bool {
+    for p in given {
+        let fixed = is_local(p) || p.ends_with(".whl") || p.ends_with(".tar.gz") || p.ends_with(".zip") || (p.contains("/") && !is_url(p))
+        for m in ["==", ">=", "<=", "~=", "!=", ">", "<", "@"] { if p.contains(m) { fixed = true } }
+        if !fixed { return true }
+    }
+    false
+}
+
+/// What is known about the stage a `RUN` is in.
+pub struct Where { pub workdir: bool, pub pip_quiet: bool, pub pipefail: bool, pub mounts: Vec<str> }
+
+/// Whether a cache is mounted at a path that contains `path`.
+pub fn Where.holds(w: Where, path: str) -> bool {
+    for m in w.mounts { if m.contains("type=") && !m.contains("type=bind") && m.contains(path) { return true } }
+    false
+}
+
+/// Rules about the commands of one `RUN`, as codes in the order of the rule list.
+pub fn run_rules(sh: Shell, at: Where) -> Vec<str> {
+    let hit: Set<str> = Set.new()
+    let calls: Vec<Call> = []
+    for c in sh.cmds { calls.push(call(c)) }
+    let apt_update = false
+    let lists_gone = false
+    let yum = false
+    let yum_clean = false
+    let dnf = false
+    let dnf_clean = false
+    let zypper = false
+    let zypper_clean = false
+    let yarn = false
+    let yarn_clean = false
+    for c in calls {
+        let p = c.prog
+        if one_of(p, ["ssh", "vim", "shutdown", "service", "ps", "free", "top", "kill", "mount", "ifconfig", "nano"]) { hit.insert("DL3001") }
+        if p == "cd" { hit.insert("DL3003") }
+        if p == "sudo" { hit.insert("DL3004") }
+        if p == "apt" { hit.insert("DL3027") }
+        if (p == "apt-get" || p == "apt") && c.has(["update"]) { apt_update = true }
+        if p == "apt-get" {
+            let given = c.after(["install"], ["-t", "--target-release", "-o", "--option", "-c"])
+            if given is .Some(g) {
+                let named: Vec<str> = []
+                for x in g { if !is_local(x) && !x.ends_with(".deb") { named.push(x.clone()) } }
+                if loose(named, ["=", "/"]) { hit.insert("DL3008") }
+                let quiet = c.short("y") || c.has(["--yes", "--assume-yes", "-qq"])
+                let qs: u64 = 0
+                for a in c.args { if a == "-q" || a == "--quiet" { qs += 1 }; if a.starts_with("-q=") { qs = 2 } }
+                if !quiet && qs < 2 { hit.insert("DL3014") }
+                if !c.has(["--no-install-recommends", "APT::Install-Recommends=false", "APT::Install-Recommends=0"]) { hit.insert("DL3015") }
+            }
+        }
+        if p == "rm" { for a in c.args { if a.starts_with("/var/lib/apt/lists") { lists_gone = true } } }
+        if p == "apk" {
+            if c.after(["add"], ["-t", "--virtual", "--repository", "-X"]) is .Some(g) {
+                let named: Vec<str> = []
+                for x in g { if !x.ends_with(".apk") { named.push(x.clone()) } }
+                if loose(named, ["=", "<", ">", "~"]) { hit.insert("DL3018") }
+                if !c.has(["--no-cache"]) && !at.holds("/var/cache/apk") { hit.insert("DL3019") }
+            }
+        }
+        if is_pip(c) is .Some(pip) {
+            let valued: Vec<str> = ["-i", "--index-url", "--extra-index-url", "-r", "--requirement", "-c", "--constraint", "-t", "--target", "--trusted-host", "--timeout", "--default-timeout", "-f", "--find-links", "--prefix", "--root", "--proxy", "--upgrade-strategy", "--progress-bar", "-e", "--editable", "--no-binary", "--only-binary", "--platform", "--python-version", "--root-user-action", "--retries"]
+            if pip.after(["install"], valued) is .Some(g) {
+                let files = pip.has(["-r", "--requirement", "-e", "--editable", "--constraint", "-c"])
+                for a in pip.args { if a.starts_with("--requirement=") || a.starts_with("-r") { files = true } }
+                if !files && pip_loose(g) { hit.insert("DL3013") }
+                if !pip.has(["--no-cache-dir"]) && !at.pip_quiet && pip.prog != "pipx" && !at.holds("/pip") { hit.insert("DL3042") }
+            }
+        }
+        if p == "npm" {
+            if c.after(["install"], ["--prefix", "--registry", "--loglevel", "--cache", "--cache-min"]) is .Some(g) {
+                for x in g {
+                    let from: u64 = if x.starts_with("@") { 1 } else { 0 }
+                    let fixed = is_url(x) || is_local(x) || x.ends_with(".tgz") || x.ends_with(".tar.gz") || x[from..].contains("@")
+                    if !fixed { hit.insert("DL3016") }
+                }
+            }
+        }
+        if p == "gem" { if c.after(["install", "i"], ["-v", "--version", "--source", "-i", "-n"]) is .Some(g) {
+            let version = c.has(["-v", "--version"])
+            for a in c.args { if a.starts_with("--version=") || a.starts_with("-v") { version = true } }
+            if !version && loose(g, [":"]) { hit.insert("DL3028") }
+        } }
+        if p == "yum" || p == "dnf" || p == "microdnf" {
+            let install = c.after(["install", "groupinstall", "localinstall", "reinstall"], ["-c", "--releasever", "--installroot", "--enablerepo", "--disablerepo"])
+            if c.has(["clean"]) && c.has(["all"]) { if p == "yum" { yum_clean = yum_clean || yum } else { dnf_clean = dnf_clean || dnf } }
+            if p != "yum" && c.has(["group", "upgrade"]) { dnf = true }
+            if install is .Some(g) {
+                if c.has(["install"]) { if p == "yum" { yum = true } else { dnf = true } }
+                if !c.short("y") && !c.has(["--assumeyes"]) { hit.insert(if p == "yum" { "DL3030" } else { "DL3038" }) }
+                if c.has(["install"]) { for x in g { if !rpm_fixed(x) { hit.insert(if p == "yum" { "DL3033" } else { "DL3041" }) } } }
+            }
+        }
+        if p == "rm" { for a in c.args {
+            if a.starts_with("/var/cache/yum") { yum_clean = yum_clean || yum }
+            if a.starts_with("/var/cache/libdnf5") { dnf_clean = true }
+        } }
+        if p == "zypper" {
+            if c.has(["dist-upgrade", "dup"]) { hit.insert("DL3035") }
+            if c.has(["clean", "cc"]) { zypper_clean = true }
+            if c.has(["install", "in"]) {
+                zypper = true
+                if !c.short("y") && !c.short("n") && !c.has(["--non-interactive", "--no-confirm"]) { hit.insert("DL3034") }
+                if c.after(["install", "in"], []) is .Some(g) { if loose(g, ["=", "<", ">", ".rpm"]) { hit.insert("DL3037") } }
+            }
+        }
+        if p == "yarn" {
+            if c.has(["install"]) { yarn = true }
+            if c.has(["cache"]) && c.has(["clean"]) { yarn_clean = true }
+        }
+        if p == "go" { if c.after(["install", "get"], ["-ldflags", "-tags", "-mod"]) is .Some(g) {
+            for x in g { if (!x.contains("@") || x.ends_with("@latest")) && !is_local(x) { hit.insert("DL3062") } }
+        } }
+        if p == "useradd" {
+            let high = false
+            for i in 0..c.args.len() {
+                let id = if (c.args[i] == "-u" || c.args[i] == "--uid") && i + 1 < c.args.len() { c.args[i + 1].clone() }
+                    else if c.args[i].starts_with("--uid=") { c.args[i][6..].clone() } else { "" }
+                if id.len() > 5 { high = true }
+            }
+            if high && !c.short("l") && !c.has(["--no-log-init"]) { hit.insert("DL3046") }
+        }
+        if p == "wget" {
+            let calm = c.short("q") || c.has(["--quiet", "-nv", "--no-verbose", "-o", "-a", "--output-file", "--append-output"])
+            for a in c.args { if a.starts_with("--progress") || a.starts_with("--output-file=") || a.starts_with("--append-output=") { calm = true } }
+            if !calm { hit.insert("DL3047") }
+        }
+        if p == "ln" && c.has(["/bin/sh"]) { hit.insert("DL4005") }
+    }
+    if apt_update && !lists_gone && !at.holds("/var/lib/apt") { hit.insert("DL3009") }
+    if yum && !yum_clean { hit.insert("DL3032") }
+    if dnf && !dnf_clean { hit.insert("DL3040") }
+    if zypper && !zypper_clean { hit.insert("DL3036") }
+    if yarn && !yarn_clean { hit.insert("DL3060") }
+    if sh.piped && !at.pipefail { hit.insert("DL4006") }
+    let out = hit.items()
+    out.sort()
+    out
+}

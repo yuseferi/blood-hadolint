@@ -1,0 +1,244 @@
+namespace dockerlint
+
+@derive(std.Json)
+pub struct Finding { pub file: str, pub line: u64, pub code: str, pub level: str, pub message: str }
+
+/// Level and wording of each rule. The codes are hadolint's; the wording is not.
+pub fn about(code: str) -> (str, str) {
+    match code {
+        "DL3000" => ("error", "WORKDIR should be an absolute path"),
+        "DL3001" => ("info", "this command makes little sense inside a container"),
+        "DL3002" => ("warning", "the last USER should not be root"),
+        "DL3003" => ("warning", "use WORKDIR instead of cd"),
+        "DL3004" => ("error", "do not use sudo"),
+        "DL3006" => ("warning", "give the base image a tag"),
+        "DL3007" => ("warning", "the latest tag changes over time; use a fixed version"),
+        "DL3008" => ("warning", "pin package versions: apt-get install NAME=VERSION"),
+        "DL3009" => ("info", "delete /var/lib/apt/lists after installing"),
+        "DL3011" => ("error", "ports go from 0 to 65535"),
+        "DL3012" => ("error", "only one HEALTHCHECK takes effect"),
+        "DL3013" => ("warning", "pin package versions: pip install NAME==VERSION, or use -r"),
+        "DL3014" => ("warning", "apt-get install needs -y, as nobody can answer it"),
+        "DL3015" => ("info", "add --no-install-recommends to install less"),
+        "DL3016" => ("warning", "pin package versions: npm install NAME@VERSION"),
+        "DL3018" => ("warning", "pin package versions: apk add NAME=VERSION"),
+        "DL3019" => ("info", "add --no-cache to apk add"),
+        "DL3020" => ("error", "use COPY for files and folders; ADD is for archives and URLs"),
+        "DL3021" => ("error", "with several sources, the COPY destination must end with /"),
+        "DL3022" => ("warning", "COPY --from names a stage that is not defined above"),
+        "DL3023" => ("error", "COPY --from cannot copy from its own stage"),
+        "DL3024" => ("error", "stage names must be unique"),
+        "DL3025" => ("warning", "write CMD and ENTRYPOINT as a JSON list, so that signals reach the program"),
+        "DL3027" => ("warning", "use apt-get or apt-cache; apt is meant for people"),
+        "DL3028" => ("warning", "pin gem versions: gem install NAME:VERSION"),
+        "DL3029" => ("warning", "do not fix the platform in FROM"),
+        "DL3030" => ("warning", "yum install needs -y, as nobody can answer it"),
+        "DL3032" => ("warning", "run yum clean all after installing"),
+        "DL3033" => ("warning", "pin package versions: yum install NAME-VERSION"),
+        "DL3034" => ("warning", "zypper install needs -y, as nobody can answer it"),
+        "DL3035" => ("warning", "do not run zypper dist-upgrade"),
+        "DL3036" => ("warning", "run zypper clean after installing"),
+        "DL3037" => ("warning", "pin package versions: zypper install NAME=VERSION"),
+        "DL3038" => ("warning", "dnf install needs -y, as nobody can answer it"),
+        "DL3040" => ("warning", "run dnf clean all after installing"),
+        "DL3041" => ("warning", "pin package versions: dnf install NAME-VERSION"),
+        "DL3042" => ("warning", "add --no-cache-dir to pip install"),
+        "DL3043" => ("error", "ONBUILD cannot run ONBUILD, FROM or MAINTAINER"),
+        "DL3045" => ("warning", "COPY to a relative path needs a WORKDIR first"),
+        "DL3046" => ("warning", "useradd with a high UID makes a huge image; add -l"),
+        "DL3047" => ("info", "wget fills the log; add --progress=dot:giga"),
+        "DL3059" => ("info", "consecutive RUNs could be one"),
+        "DL3060" => ("info", "run yarn cache clean after yarn install"),
+        "DL3061" => ("error", "a Dockerfile begins with FROM or ARG"),
+        "DL3062" => ("warning", "pin versions: go install PATH@VERSION"),
+        "DL4000" => ("error", "MAINTAINER is deprecated; use LABEL"),
+        "DL4001" => ("warning", "use either wget or curl, not both"),
+        "DL4003" => ("warning", "only the last CMD takes effect"),
+        "DL4004" => ("error", "only the last ENTRYPOINT takes effect"),
+        "DL4005" => ("warning", "use SHELL to change the shell"),
+        "DL4006" => ("warning", "a failure before a pipe goes unnoticed; use SHELL with -o pipefail"),
+        _ => ("error", "unknown rule"),
+    }
+}
+
+priv struct Stage { name: str, image: str, line: u64 }
+
+/// The numbers, from 1, of the stages that end up in the image: the last one and those others are built on.
+priv fn lasting(all: Vec<Step>) -> Vec<u64> {
+    let names: Vec<str> = []
+    let bases: Vec<str> = []
+    for s in all {
+        if s.name != "FROM" || s.onbuild { continue }
+        let parts = words(flags(s.rest).1)
+        bases.push(if parts.len() > 0 { parts[0].clone() } else { "" })
+        names.push(if parts.len() > 2 { parts[2].clone() } else { "" })
+    }
+    let out: Vec<u64> = [names.len()]
+    for i in 0..names.len() { if names[i] != "" && bases.contains(names[i]) { out.push(i + 1) } }
+    out
+}
+
+priv fn unquote(s: str) -> str { s.replace("\"", "").replace("'", "") }
+
+priv fn is_archive(p: str) -> bool {
+    for e in [".tar", ".gz", ".tgz", ".bz2", ".xz", ".tbz", ".tbz2", ".txz", ".lzma", ".tlz", ".Z", ".zst", ".tzst"] { if p.ends_with(e) { return true } }
+    false
+}
+
+priv fn number(s: str) -> Option<u64> { try { Option.Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } => Option.None, std.Overflow { .. } => Option.Some(u64.MAX) } }
+
+/// Checks one Dockerfile. Findings come in line order.
+pub fn lint(src: str, file: str, off: Vec<str>) -> Vec<Finding> {
+    let ignore = global_ignores(src)
+    for c in off { ignore.push(c.clone()) }
+    let all = steps(src)
+    let out: Vec<Finding> = []
+    let stages: Vec<Stage> = []
+    let cmd: u64 = 0
+    let entry: u64 = 0
+    let health: u64 = 0
+    let at = Where { workdir: false, pip_quiet: false, pipefail: false, mounts: [] }
+    let wget = false
+    let curl = false
+    let root_line: u64 = 0
+    let begun = false
+    // The mounts of the previous instruction, if it was a RUN of one command.
+    let single: Option<str> = Option.None
+    // What each finished stage leaves to the stages built on it.
+    let left: Map<str, Where> = Map.new()
+    let kept = lasting(all)
+    for s in all {
+        let codes: Vec<str> = []
+        if s.name == "FROM" {
+            begun = true
+            let (given, rest) = flags(s.rest)
+            let parts = words(rest)
+            let image = if parts.len() > 0 { parts[0].clone() } else { "" }
+            let name = if parts.len() > 2 { parts[2].clone() } else { "" }
+            let known = false
+            for old in stages { if old.name == image && image != "" { known = true } }
+            if stages.len() > 0 {
+                let done = stages[stages.len() - 1]
+                left.insert(if done.name == "" { done.image.clone() } else { done.name.clone() }, at.clone())
+            }
+            if name != "" { for old in stages { if old.name == name { codes.push("DL3024") } } }
+            if flag(given, "platform") is .Some(p) { if !p.contains("$") { codes.push("DL3029") } }
+            let slash = 0u64
+            for i in 0..image.len() { if image.byte(i) == 47 { slash = i } }
+            let tag = image[slash..].contains(":")
+            if !known && image != "scratch" && !image.contains("@") {
+                if !tag { if !image.contains("$") { codes.push("DL3006") } }
+                else if image.ends_with(":latest") { codes.push("DL3007") }
+            }
+            if root_line > 0 && !ignore.contains("DL3002") { add(mut out, file, root_line, "DL3002") }
+            root_line = 0
+            stages.push(Stage { name, image: image.clone(), line: s.line })
+            cmd = 0
+            entry = 0
+            health = 0
+            wget = false
+            curl = false
+            at = left.get_cloned(image) ?? Where { workdir: false, pip_quiet: false, pipefail: false, mounts: [] }
+        } else if !begun && s.name != "ARG" {
+            codes.push("DL3061")
+            begun = true
+        }
+        if s.onbuild && (s.name == "FROM" || s.name == "ONBUILD" || s.name == "MAINTAINER") { codes.push("DL3043") }
+        if s.onbuild {
+            for c in codes { if !s.ignored.contains(c) && !ignore.contains(c) { add(mut out, file, s.line, c) } }
+            continue
+        }
+        if s.name == "MAINTAINER" { codes.push("DL4000") }
+        if s.name == "WORKDIR" {
+            let p = unquote(s.rest)
+            let drive = p.len() > 1 && p.byte(1) == 58
+            if !p.starts_with("/") && !p.starts_with("$") && !drive { codes.push("DL3000") }
+            at.workdir = true
+        }
+        if s.name == "USER" {
+            let who = first(unquote(s.rest)).0
+            let user = who[..(who.find(":") ?? who.len())].clone()
+            root_line = if user == "root" || user == "0" { s.line } else { 0 }
+        }
+        if s.name == "EXPOSE" {
+            for p in words(s.rest) {
+                let range = p[..(p.find("/") ?? p.len())].clone()
+                for side in range.split("-") {
+                    if number(side) is .Some(n) { if n > 65535 { codes.push("DL3011") } }
+                }
+            }
+        }
+        if s.name == "HEALTHCHECK" {
+            health += 1
+            if health > 1 { codes.push("DL3012") }
+            let (how, what) = first(flags(s.rest).1)
+            if std.text.upper(how) == "CMD" && list(what) is .None { codes.push("DL3025") }
+        }
+        if s.name == "CMD" || s.name == "ENTRYPOINT" {
+            if list(s.rest) is .None { codes.push("DL3025") }
+            if s.name == "CMD" { cmd += 1; if cmd > 1 { codes.push("DL4003") } }
+            else { entry += 1; if entry > 1 { codes.push("DL4004") } }
+        }
+        if s.name == "ENV" && s.rest.contains("PIP_NO_CACHE_DIR") {
+            let v = s.rest[(s.rest.find("PIP_NO_CACHE_DIR") ?? 0) + 16..].trim().clone()
+            let first_word = first(v.replace("=", " ")).0
+            at.pip_quiet = !one_of(std.text.lower(unquote(first_word)), ["0", "off", "no", "false", ""])
+        }
+        if s.name == "SHELL" {
+            at.pipefail = s.rest.contains("pipefail") || s.rest.contains("pwsh") || s.rest.contains("powershell")
+        }
+        if s.name == "COPY" || s.name == "ADD" {
+            let (given, rest) = flags(s.rest)
+            let parts = if list(rest) is .Some(l) { l.clone() } else { words(rest) }
+            if parts.len() > 1 {
+                let to = parts[parts.len() - 1].clone()
+                let from = parts[..parts.len() - 1].to_vec()
+                if s.name == "COPY" {
+                    if from.len() > 1 && !to.ends_with("/") { codes.push("DL3021") }
+                    let drive = to.len() > 1 && to.byte(1) == 58
+                    if !at.workdir && !to.starts_with("/") && !to.starts_with("$") && !drive { codes.push("DL3045") }
+                } else {
+                    let plain = false
+                    for f in from { if !is_url(f) && !is_archive(f) && !f.starts_with("git@") && !f.starts_with("<<") { plain = true } }
+                    if plain { codes.push("DL3020") }
+                }
+            }
+            if s.name == "COPY" { if flag(given, "from") is .Some(f) {
+                let own = stages.len() > 0 && stages[stages.len() - 1].name == f && f != ""
+                let known = number(f) is .Some(_) || f.contains(":") || f.contains("$")
+                for i in 0..stages.len() { if stages[i].name == f { known = true } }
+                if own { codes.push("DL3023") } else if !known { codes.push("DL3022") }
+            } }
+        }
+        if s.name == "RUN" {
+            let (given, rest) = flags(s.rest)
+            at.mounts.clear()
+            for g in given { at.mounts.push(g.clone()) }
+            let sh = if list(rest) is .Some(l) { Shell { cmds: [Cmd { words: l.clone() }], piped: false } } else { shell(rest) }
+            for c in run_rules(sh, at) {
+                // What a stage that is thrown away leaves behind does not matter.
+                if (c == "DL3009" || c == "DL3060") && !kept.contains(stages.len()) { continue }
+                codes.push(c.clone())
+            }
+            let w = false
+            let k = false
+            for c in sh.cmds { let p = call(c).prog; if p == "wget" { w = true }; if p == "curl" { k = true } }
+            if (w && (curl || k)) || (k && (wget || w)) { codes.push("DL4001") }
+            if w { wget = true }
+            if k { curl = true }
+            let mounts = std.text.join(given, " ")
+            let alone = sh.cmds.len() < 2
+            if alone && single is .Some(before) { if before == mounts { codes.push("DL3059") } }
+            single = if alone { Option.Some(mounts) } else { Option.None }
+        } else { single = Option.None }
+        for c in codes { if !s.ignored.contains(c) && !ignore.contains(c) { add(mut out, file, s.line, c) } }
+    }
+    if root_line > 0 && !ignore.contains("DL3002") { add(mut out, file, root_line, "DL3002") }
+    out.sort_by { a, b => if a.line == b.line { Ord.cmp(a.code, b.code) } else { Ord.cmp(a.line, b.line) } }
+    out
+}
+
+priv fn add(mut out: Vec<Finding>, file: str, line: u64, code: str) {
+    let (level, message) = about(code)
+    out.push(Finding { file: file.clone(), line, code: code.clone(), level, message })
+}

@@ -1,0 +1,60 @@
+/// `blood-hadolint`: finds common mistakes in Dockerfiles.
+namespace dockerlint
+
+/// Find common mistakes in Dockerfiles. Exits 1 when there are any.
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(value_name: "CODE", help: "Leave out a rule, such as DL3008; repeat for more")
+    ignore: Vec<str>,
+    @cli.Command(value_name: "LEVEL", help: "Only fail for this level or worse: error, warning or info", default: "info")
+    failure_threshold: str,
+    @cli.Command(help: "Always exit 0 when the files could be read")
+    no_fail: bool,
+    @cli.Command(help: "Print the results as JSON")
+    json: bool,
+    @cli.Command(positional: true, help: "Dockerfiles to check; - is standard input [default: Dockerfile]")
+    files: Vec<str>,
+}
+
+pub struct Refused { pub why: str }
+
+pub fn weight(level: str) -> u64 fails { Refused } {
+    match level {
+        "error" => 3,
+        "warning" => 2,
+        "info" => 1,
+        _ => fail Refused { why: "--failure-threshold must be error, warning or info, not $level" },
+    }
+}
+
+priv fn stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let all = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut all)? > 0 {}
+    std.text.from_utf8_lossy(all.view_of())
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let a = cli.parse_versioned<Args>("blood-hadolint", "0.1.0", std.os.args())?
+        let least = weight(a.failure_threshold)?
+        let files: Vec<str> = if a.files.len() == 0 { ["Dockerfile"] } else { a.files.clone() }
+        let found: Vec<Finding> = []
+        for f in files {
+            let src = if f == "-" { stdin()? } else { std.sys.Fs.read_text(f)? }
+            for x in lint(src, f, a.ignore) { found.push(x.clone()) }
+        }
+        let bad = false
+        let out = ""
+        for x in found {
+            if weight(x.level)? >= least { bad = true }
+            out.push("${x.file}:${x.line} ${x.code} ${x.level}: ${x.message}\n")
+        }
+        std.sys.Stdio.write_out(if a.json { "${std.json.encode(found)}\n" } else { out })?
+        if bad && !a.no_fail { 1 } else { 0 }
+    } catch {
+        Refused { why } => { std.sys.Stdio.eprintln("blood-hadolint: $why"); 2 },
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("blood-hadolint: $path: $kind"); 2 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("blood-hadolint: a file is not UTF-8 text"); 2 },
+        u => cli.report(u),
+    }
+}
