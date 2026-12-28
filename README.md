@@ -1,5 +1,7 @@
 # blood-hadolint
 
+[![BloodPkg](https://bloodpkg.org/badge/yuseferi/blood-hadolint.svg)](https://bloodpkg.org/pkg/yuseferi/blood-hadolint/)
+
 Finds common mistakes in Dockerfiles. A port of the Dockerfile rules of [hadolint](https://github.com/hadolint/hadolint) to [Blood](https://github.com/anomalyco/blood).
 
 ```console
